@@ -13,6 +13,7 @@ const attendanceRoutes = require('./routes/attendanceRoutes');
 const startKeepAlive = require('./utils/keepAlive');
 const { startFacultyCalendarPushScheduler } = require("./utils/facultyCalendarPush");
 const projectFormRoutes = require('./routes/projectFormRoutes');
+const portalFormRoutes = require('./routes/portalFormRoutes');
 const labSubmissionRoutes = require('./routes/labSubmissionRoutes');
 const publicLabSubmissionRoutes = require('./routes/publicLabSubmissionRoutes');
 const routineRoutes = require('./routes/routineRoutes');
@@ -25,6 +26,7 @@ const {
   MAX_SUBMISSION_UPLOAD_MB,
 } = require('./middleware/submissionUploadMiddleware');
 const { MAX_COURSE_FILE_UPLOAD_MB } = require('./middleware/courseFileUploadMiddleware');
+const { MAX_FORM_FILE_MB } = require('./middleware/portalFormUpload');
 
 const app = express();
 
@@ -103,6 +105,7 @@ app.use('/api/student', studentRoute);
 app.use('/api/complaints', complaintRoute);
 app.use('/api/attendance', attendanceRoutes);
 app.use('/api/project-form', projectFormRoutes);
+app.use('/api/forms', portalFormRoutes);
 app.use('/api/lab-submissions', labSubmissionRoutes);
 app.use('/api/public-lab-submissions', publicLabSubmissionRoutes);
 app.use('/api/routine', routineRoutes);
@@ -115,10 +118,15 @@ app.use("/api/exam-duties", examDutyRoutes);
 app.use((err, _req, res, next) => {
   if (err?.code === 'LIMIT_FILE_SIZE') {
     const isCourseFileUpload = String(_req?.originalUrl || '').includes('/course-file/');
-    const limit = isCourseFileUpload ? MAX_COURSE_FILE_UPLOAD_MB : MAX_SUBMISSION_UPLOAD_MB;
+    const isPortalFormUpload = String(_req?.originalUrl || '').includes('/api/forms/');
+    const limit = isPortalFormUpload ? MAX_FORM_FILE_MB : isCourseFileUpload ? MAX_COURSE_FILE_UPLOAD_MB : MAX_SUBMISSION_UPLOAD_MB;
     return res.status(400).json({
       message: `File is too large. The portal upload limit is ${limit} MB.`,
     });
+  }
+
+  if (err?.code === 'LIMIT_FILE_COUNT' || err?.code === 'LIMIT_FIELD_COUNT') {
+    return res.status(400).json({ message: 'Too many files or form fields were uploaded.' });
   }
 
   if (err?.message?.startsWith('Invalid file type.')) {

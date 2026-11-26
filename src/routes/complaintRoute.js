@@ -3,6 +3,7 @@
 const express = require('express');
 const { issueAttachmentUpload } = require('../middleware/issueAttachmentUpload');
 const router = express.Router();
+const { getIssueReport } = require('../controllers/issueReportController');
 
 const {
   authMiddleware,
@@ -32,6 +33,7 @@ router.get('/student', authMiddleware, requireStudent, getStudentComplaints);
 
 // TEACHER routes
 router.get('/teacher', authMiddleware, requireTeacher, getTeacherComplaints);
+router.get('/teacher/report', authMiddleware, requireTeacher, getIssueReport);
 router.post('/teacher/access/bulk', authMiddleware, requireTeacher, bulkManageIssueAccess);
 
 router.post(
