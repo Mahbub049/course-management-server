@@ -2,6 +2,7 @@ const Attendance = require("../models/Attendance");
 const Course = require("../models/Course");
 const Enrollment = require("../models/Enrollment");
 const User = require("../models/User");
+const { matchAttendance, resolveAttendance, previewKey } = require("../utils/attendanceCopyMatching");
 const {
   getDepartmentLineForProgram,
 } = require("../constants/bubtAcademicPrograms");
@@ -549,122 +550,86 @@ const updateAttendanceByDay = async (req, res) => {
   }
 };
 
-// -------------------- COPY (one saved period to another) --------------------
-// POST /api/attendance/copy
-// body: { courseId, sourceDate, sourcePeriod, targetDate, targetPeriod, overwrite }
+// -------------------- COPY (same or different courses) --------------------
+// POST /api/attendance/copy — preview: true performs a read-only comparison.
+// Commit rechecks both courses, the source records, target roster and target state.
 const copyAttendancePeriod = async (req, res) => {
   try {
     const teacherId = req.user?.userId || req.user?.id;
     if (!teacherId) return res.status(401).json({ message: "Unauthorized" });
-
-    const {
-      courseId,
-      sourceDate,
-      sourcePeriod,
-      targetDate,
-      targetPeriod,
-      overwrite = true,
-    } = req.body || {};
-
-    if (!courseId || !sourceDate || !sourcePeriod || !targetDate || !targetPeriod) {
-      return res.status(400).json({
-        message: "courseId, source date/period and target date/period are required",
-      });
+    const { courseId, sourceDate, sourcePeriod, targetDate, targetPeriod,
+      overwrite = false, preview = false, reviewKey, decisions = [] } = req.body || {};
+    // courseId remains supported for older same-course clients.
+    const sourceCourseId = req.body?.sourceCourseId || courseId;
+    const targetCourseId = req.body?.targetCourseId || sourceCourseId;
+    const validId = value => typeof value === "string" && /^[a-f0-9]{24}$/i.test(value);
+    const validDate = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+      !Number.isNaN(dateOnly(value).getTime()) && dateOnly(value).toISOString().slice(0, 10) === value;
+    const sourceP = Number(sourcePeriod), targetP = Number(targetPeriod);
+    if (!validId(sourceCourseId) || !validId(targetCourseId) || !validDate(sourceDate) || !validDate(targetDate) ||
+        !Number.isInteger(sourceP) || sourceP < 1 || sourceP > 20 || !Number.isInteger(targetP) || targetP < 1 || targetP > 20 ||
+        typeof overwrite !== "boolean" || typeof preview !== "boolean") {
+      return res.status(400).json({ message: "Select valid source and target courses, dates and periods." });
     }
-
-    const sourceP = Number(sourcePeriod);
-    const targetP = Number(targetPeriod);
-    if (!Number.isInteger(sourceP) || sourceP < 1 || !Number.isInteger(targetP) || targetP < 1) {
-      return res.status(400).json({ message: "Source and target periods must be valid period numbers." });
-    }
-
-    if (String(sourceDate) === String(targetDate) && sourceP === targetP) {
+    const [sourceCourse, targetCourse] = await Promise.all([
+      Course.findOne({ _id: sourceCourseId, createdBy: teacherId }),
+      Course.findOne({ _id: targetCourseId, createdBy: teacherId }),
+    ]);
+    if (!sourceCourse || !targetCourse) return res.status(404).json({ message: "Source or target course not found for this teacher." });
+    const sameCourse = String(sourceCourse._id) === String(targetCourse._id);
+    if (sameCourse && sourceDate === targetDate && sourceP === targetP) {
       return res.status(400).json({ message: "Source and target attendance cannot be the same." });
     }
-
-    const course = await Course.findOne({ _id: courseId, createdBy: teacherId });
-    if (!course) {
-      return res.status(404).json({ message: "Course not found for this teacher" });
-    }
-
-    const sourceRange = dayRange(sourceDate);
-    let source = await Attendance.findOne({
-      course: courseId,
-      date: { $gte: sourceRange.start, $lte: sourceRange.end },
-      period: sourceP,
-    }).select("records period numClasses");
-
-    // Legacy attendance stored one document for several periods. In that format
-    // every represented period has the same attendance records.
-    if (!source) {
-      const legacy = await Attendance.findOne({
-        course: courseId,
-        date: { $gte: sourceRange.start, $lte: sourceRange.end },
-        period: { $exists: false },
-      }).select("records numClasses");
-
-      if (legacy && sourceP <= Number(legacy.numClasses || 1)) {
-        source = legacy;
-      }
-    }
-
-    if (!source) {
-      return res.status(404).json({
-        message: `No attendance found for Period ${sourceP} on ${sourceDate}.`,
-      });
-    }
-
-    const copiedRecords = (source.records || []).map((r) => ({
-      roll: String(r.roll),
-      present: !!r.present,
-    }));
-
-    const targetRange = dayRange(targetDate);
-    let target = await Attendance.findOne({
-      course: courseId,
-      date: { $gte: targetRange.start, $lte: targetRange.end },
-      period: targetP,
-    });
-
+    const sourceRange = dayRange(sourceDate), targetRange = dayRange(targetDate);
+    const sourceQuery = { course: sourceCourse._id, date: { $gte: sourceRange.start, $lte: sourceRange.end } };
+    const targetQuery = { course: targetCourse._id, date: { $gte: targetRange.start, $lte: targetRange.end } };
+    const [periodSource, target, targetLegacy, enrollments] = await Promise.all([
+      Attendance.findOne({ ...sourceQuery, period: sourceP }).lean(),
+      Attendance.findOne({ ...targetQuery, period: targetP }).lean(),
+      Attendance.findOne({ ...targetQuery, period: { $exists: false }, numClasses: { $gte: targetP } }).lean(),
+      Enrollment.find({ course: targetCourse._id }).populate("student", "username name").lean(),
+    ]);
+    const source = periodSource || await Attendance.findOne({ ...sourceQuery, period: { $exists: false }, numClasses: { $gte: sourceP } }).lean();
+    if (!source) return res.status(404).json({ message: `No attendance found for Period ${sourceP} on ${sourceDate}.` });
+    // Combined legacy periods cannot be individually replaced safely.
+    if (targetLegacy && !target) return res.status(409).json({ message: "The target period belongs to a legacy combined attendance record. Choose another target period." });
+    if (target && !overwrite) return res.status(409).json({ message: `Attendance already exists for Period ${targetP} on ${targetDate}. Enable replacement to continue.` });
+    if (enrollments.some(enrollment => !enrollment.student?.username)) return res.status(409).json({ message: "The target course has an invalid student enrollment. Correct its roster before copying." });
+    const roster = enrollments.map(({ student }) => ({ roll: String(student.username), name: student.name || "" }))
+      .sort((a, b) => a.roll.localeCompare(b.roll, undefined, { numeric: true }));
+    if (!roster.length) return res.status(400).json({ message: "The target course has no enrolled students." });
+    const plan = matchAttendance(source.records, roster);
+    const key = previewKey({ teacherId: String(teacherId), sourceCourseId: String(sourceCourse._id), targetCourseId: String(targetCourse._id), sourceDate, sourceP, targetDate, targetP, overwrite,
+      sourceId: String(source._id), sourceRecords: source.records, roster, targetId: target ? String(target._id) : null, targetUpdatedAt: target?.updatedAt, targetRecords: target?.records });
+    const summary = { sourceTotal: plan.sourceTotal, targetTotal: plan.targetTotal,
+      matched: plan.matched.length, matchedPresent: plan.matched.filter(student => student.present).length,
+      matchedAbsent: plan.matched.filter(student => !student.present).length,
+      unmatched: plan.unmatched.length, sourceOnly: plan.sourceOnly.length, targetExists: Boolean(target) };
+    if (preview) return res.json({ reviewKey: key, summary, unmatched: plan.unmatched });
+    // Older same-course callers remain compatible when no manual decisions are needed.
+    const legacyRequest = !req.body?.sourceCourseId && !req.body?.targetCourseId && sameCourse && !plan.unmatched.length && !plan.sourceOnly.length;
+    if ((!legacyRequest || reviewKey) && reviewKey !== key) return res.status(409).json({ code: "COPY_REVIEW_REQUIRED", message: "Attendance or enrollment has changed, or no preview was made. Review the latest comparison before copying." });
+    const records = resolveAttendance(plan, decisions);
+    if (!records) return res.status(400).json({ message: "Choose Present or Absent for every unmatched target student." });
     let action = "created";
     if (target) {
-      if (!overwrite) {
-        return res.status(409).json({
-          message: `Attendance already exists for Period ${targetP} on ${targetDate}. Enable overwrite to replace it.`,
-        });
-      }
-      target.records = copiedRecords;
-      target.section = course.section;
-      target.numClasses = 1;
-      await target.save();
+      // Protect against changes made after the comparison was calculated.
+      const result = await Attendance.updateOne({ _id: target._id, updatedAt: target.updatedAt ?? { $exists: false }, records: target.records },
+        { $set: { records, section: targetCourse.section, numClasses: 1 } }, { runValidators: true });
+      if (!result.matchedCount) return res.status(409).json({ code: "COPY_REVIEW_REQUIRED", message: "Target attendance changed. Review again before replacing it." });
       action = "overwritten";
     } else {
-      target = await Attendance.create({
-        teacher: teacherId,
-        course: courseId,
-        section: course.section,
-        date: dateOnly(targetDate),
-        period: targetP,
-        numClasses: 1,
-        records: copiedRecords,
-      });
+      await Attendance.create({ teacher: teacherId, course: targetCourse._id, section: targetCourse.section,
+        date: dateOnly(targetDate), period: targetP, numClasses: 1, records });
     }
-
-    const present = copiedRecords.filter((r) => r.present).length;
-    return res.json({
-      message: `Attendance ${action} successfully.`,
-      action,
-      source: { date: sourceDate, period: sourceP },
-      target: { date: targetDate, period: targetP },
-      totalStudents: copiedRecords.length,
-      present,
-      absent: copiedRecords.length - present,
-    });
+    const present = records.filter(record => record.present).length;
+    return res.json({ message: `Attendance ${action} successfully.`, action,
+      source: { courseId: sourceCourseId, date: sourceDate, period: sourceP },
+      target: { courseId: targetCourseId, date: targetDate, period: targetP },
+      totalStudents: records.length, present, absent: records.length - present, summary });
   } catch (err) {
     console.error("copyAttendancePeriod error:", err);
-    if (err?.code === 11000) {
-      return res.status(409).json({ message: "Attendance already exists for the target period." });
-    }
+    if (err?.code === 11000) return res.status(409).json({ code: "COPY_REVIEW_REQUIRED", message: "Target attendance already exists. Review again before replacing it." });
     return res.status(500).json({ message: "Failed to copy attendance" });
   }
 };
