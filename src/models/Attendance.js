@@ -47,4 +47,7 @@ attendanceSchema.index(
   }
 );
 
+// Course-first index supports student summary and attendance-sheet lookups.
+attendanceSchema.index({ course: 1, date: 1, period: 1 });
+
 module.exports = mongoose.model("Attendance", attendanceSchema);

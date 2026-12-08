@@ -6,6 +6,7 @@ const {
   createAttendanceBulk,
   getAttendanceSheet,
   getStudentAttendanceSheet,
+  getStudentAttendanceAlerts,
   getAttendanceByDay,
   getAttendanceSessions,
   updateAttendanceByDay,
@@ -29,6 +30,7 @@ router.post("/copy", authMiddleware, requireTeacher, copyAttendancePeriod);
 router.get("/sheet", authMiddleware, requireTeacher, getAttendanceSheet);
 router.get("/sessions", authMiddleware, requireTeacher, getAttendanceSessions);
 router.get("/student-sheet", authMiddleware, requireStudent, getStudentAttendanceSheet);
+router.get("/student-alerts", authMiddleware, requireStudent, getStudentAttendanceAlerts);
 
 // Teacher: load existing attendance of a day (period-wise)
 router.get("/day", authMiddleware, requireTeacher, getAttendanceByDay);

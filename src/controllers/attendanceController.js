@@ -400,6 +400,71 @@ const getStudentAttendanceSheet = async (req, res) => {
   }
 };
 
+// -------------------- DASHBOARD ALERTS (student) --------------------
+// Return only the low-attendance summaries for active enrolled courses.
+const getStudentAttendanceAlerts = async (req, res) => {
+  try {
+    const studentId = req.user?.userId || req.user?.id;
+    if (!studentId) return res.status(401).json({ message: "Unauthorized" });
+
+    const [studentUser, enrollments] = await Promise.all([
+      User.findById(studentId).select("username role").lean(),
+      Enrollment.find({ student: studentId })
+        .select("course")
+        .populate("course", "code title archived")
+        .lean(),
+    ]);
+    if (!studentUser || studentUser.role !== "student") {
+      return res.status(403).json({ message: "Student access only" });
+    }
+
+    const courses = new Map();
+    for (const enrollment of enrollments) {
+      const course = enrollment.course;
+      if (course && course.archived !== true) courses.set(String(course._id), course);
+    }
+    res.set("Cache-Control", "private, no-store");
+    if (!courses.size) return res.json([]);
+
+    const roll = String(studentUser.username);
+    // The projection keeps only the first matching record, just as the full
+    // attendance sheet uses Array.find. Never load other students' records.
+    const docs = await Attendance.find({
+      course: { $in: Array.from(courses.values(), (course) => course._id) },
+    }).select({ course: 1, period: 1, numClasses: 1, records: { $elemMatch: { roll } } }).lean();
+
+    const totals = new Map();
+    for (const doc of docs) {
+      const id = String(doc.course);
+      if (!courses.has(id)) continue;
+      // Match the existing sheet's period-wise and legacy multi-class rules.
+      const count = doc.period && Number(doc.period) >= 1
+        ? 1
+        : Math.max(0, Math.floor(Number(doc.numClasses || 1)));
+      if (!Number.isFinite(count) || count <= 0) continue;
+      const total = totals.get(id) || { totalClasses: 0, totalPresent: 0 };
+      total.totalClasses += count;
+      if (doc.records?.[0]?.present) total.totalPresent += count;
+      totals.set(id, total);
+    }
+
+    const alerts = [];
+    for (const [id, total] of totals) {
+      const { totalClasses, totalPresent } = total;
+      const percentage = Math.min(100, Math.max(0, totalPresent / totalClasses * 100));
+      if (percentage >= 60) continue;
+      const course = courses.get(id);
+      alerts.push({ id, code: course.code || "Course", title: course.title || "",
+        percentage, totalPresent, totalClasses, isCritical: percentage < 50 });
+    }
+    alerts.sort((a, b) => Number(b.isCritical) - Number(a.isCritical) || a.percentage - b.percentage);
+    return res.json(alerts);
+  } catch (err) {
+    console.error("getStudentAttendanceAlerts error:", err);
+    return res.status(500).json({ message: "Failed to fetch attendance alerts" });
+  }
+};
+
 // -------------------- RECORDED SESSIONS (teacher) --------------------
 // Lightweight dates + periods only: used by Update, Delete and Copy From.
 // A legacy multi-period document can be copied, but cannot safely be edited
@@ -685,6 +750,7 @@ module.exports = {
   createAttendanceBulk,
   getAttendanceSheet,
   getStudentAttendanceSheet,
+  getStudentAttendanceAlerts,
   getAttendanceByDay,
   getAttendanceSessions,
   updateAttendanceByDay,
