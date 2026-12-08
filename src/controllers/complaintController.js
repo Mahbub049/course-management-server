@@ -90,12 +90,21 @@ async function createStudentComplaint(req, res) {
     const studentId = req.user?.userId;
     if (!studentId) throw errorWithStatus("Unauthorized", 401);
     const { courseId, assessmentId, category = "marks" } = req.body;
-    const message = String(req.body.message || "").trim();
-    if (!mongoose.isValidObjectId(courseId) || !message) {
-      throw errorWithStatus("Course and written application are required");
+    const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+    const files = req.files || [];
+    if (!mongoose.isValidObjectId(courseId)) {
+      throw errorWithStatus("A valid course is required");
     }
     if (!["marks", "attendance", "general"].includes(category)) {
       throw errorWithStatus("Invalid issue category");
+    }
+    if (category === "attendance" && files.some((file) => !file.size)) {
+      throw errorWithStatus("Empty attachments are not supported");
+    }
+    if (!message && (category !== "attendance" || files.length === 0)) {
+      throw errorWithStatus(category === "attendance"
+        ? "Attach at least one supporting file or write an application"
+        : "Written application is required");
     }
 
     const course = await Course.findById(courseId).select("createdBy archived complaintSettings");
@@ -117,7 +126,7 @@ async function createStudentComplaint(req, res) {
     if (category !== "marks" && assessmentId) {
       throw errorWithStatus("Assessments are only supported for marks issues");
     }
-    if (category === "marks" && (req.files || []).length) {
+    if (category === "marks" && files.length) {
       throw errorWithStatus("Attachments are supported for general and attendance issues");
     }
 
@@ -170,7 +179,7 @@ async function createStudentComplaint(req, res) {
       .select("teacher").lean();
     const teacher = course.createdBy || teacherEnrollment?.teacher;
     if (!teacher) throw errorWithStatus("No teacher assigned to this course");
-    uploaded = await uploadIssueAttachments(req.files || [], studentId, courseId);
+    uploaded = await uploadIssueAttachments(files, studentId, courseId);
 
     const payload = {
       student: studentId, teacher, course: courseId,

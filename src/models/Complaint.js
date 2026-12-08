@@ -75,7 +75,11 @@ const complaintSchema = new mongoose.Schema(
 
     message: {
       type: String,
-      required: true,
+      // Only attendance applications may use an uploaded document instead of text.
+      required: function () {
+        return this.category !== "attendance" || !this.attachments?.some((file) => file.size > 0);
+      },
+      default: "",
       trim: true,
     },
 

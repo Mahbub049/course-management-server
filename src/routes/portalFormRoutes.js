@@ -16,11 +16,21 @@ router.post('/teacher/:formId/notices', ...teacherOnly, c.addNotice);
 router.delete('/teacher/:formId/notices/:noticeId', ...teacherOnly, c.deleteNotice);
 router.put('/teacher/:formId/disputes/:disputeId', ...teacherOnly, c.resolveDispute);
 
-router.get('/student/topic-alerts', ...studentOnly, c.unreadTopicAlerts);
-router.post('/student/topic-alerts/seen', ...studentOnly, c.markTopicAlertsSeen);
-router.get('/student', ...studentOnly, c.listStudent);
-router.get('/student/:formId', ...studentOnly, c.studentDetails);
-router.post('/student/:formId/submit', ...studentOnly, portalFormUpload.any(), c.submit);
-router.put('/student/:formId/submissions/:submissionId/members', ...studentOnly, c.updateGroupMembers);
-router.post('/student/:formId/disputes', ...studentOnly, c.addDispute);
+// Temporary student-only pause; teacher routes and saved form data remain intact.
+// Match the client STUDENT_FORMS_ENABLED switch when re-enabling.
+const STUDENT_FORMS_ENABLED = false;
+router.use('/student', ...studentOnly, (_req, res, next) => {
+  if (!STUDENT_FORMS_ENABLED) {
+    return res.status(403).json({ message: 'Student forms are temporarily unavailable.' });
+  }
+  next();
+});
+
+router.get('/student/topic-alerts', c.unreadTopicAlerts);
+router.post('/student/topic-alerts/seen', c.markTopicAlertsSeen);
+router.get('/student', c.listStudent);
+router.get('/student/:formId', c.studentDetails);
+router.post('/student/:formId/submit', portalFormUpload.any(), c.submit);
+router.put('/student/:formId/submissions/:submissionId/members', c.updateGroupMembers);
+router.post('/student/:formId/disputes', c.addDispute);
 module.exports = router;
