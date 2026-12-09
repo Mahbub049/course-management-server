@@ -17,10 +17,10 @@ const {
   buildCourseFileStoragePath,
   uploadCourseFileBuffer,
   deleteCourseFileObject,
-  createCourseFileSignedUrl,
   downloadCourseFileBuffer,
 } = require("../utils/courseFileStorage");
 const { convertOfficeBufferToPdf } = require("../utils/officePdfConversion");
+const { canonicalExamGroup, reconcileExamSelections } = require("../utils/courseFileExamGroups");
 
 const THEORY_CHECKLIST = [
   { key: "outline", title: "Course Outline", mode: "single" },
@@ -161,10 +161,10 @@ function formatSuggestion(scopeKey, title, assessmentId, entries = []) {
 async function buildSuggestions(courseId, assessments, config) {
   const [enrollments, marks, submissions, obeBlueprints, obeMarks] = await Promise.all([
     Enrollment.find({ course: courseId }).populate("student", "name username").lean(),
-    Mark.find({ course: courseId }).lean(),
-    LabSubmission.find({ course: courseId, storageDeleted: { $ne: true } }).lean(),
-    ObeAssessmentBlueprint.find({ course: courseId }).sort({ order: 1, createdAt: 1 }).lean(),
-    ObeStudentMark.find({ course: courseId }).lean(),
+    Mark.find({ course: courseId }).select("student assessment status obtainedMarks subMarks").lean(),
+    LabSubmission.find({ course: courseId, storageDeleted: { $ne: true } }).select("student assessment originalFileName").lean(),
+    ObeAssessmentBlueprint.find({ course: courseId }).select("assessmentType assessmentName totalMarks order createdAt").sort({ order: 1, createdAt: 1 }).lean(),
+    ObeStudentMark.find({ course: courseId }).select("blueprint student status totalMarks").lean(),
   ]);
 
   const studentMap = new Map();
@@ -255,8 +255,11 @@ async function buildSuggestions(courseId, assessments, config) {
   // In particular, CT-1 may exist only in OBE, so source CT/mid/final/assignment
   // candidates from this SAME course as a fallback. Never query sibling marks here.
   const obeMarksByBlueprint = new Map();
+  const obeTotalByStudent = new Map();
   obeMarks.forEach((row) => {
     if (row.status !== "present") return;
+    const sid = String(row.student);
+    obeTotalByStudent.set(sid, (obeTotalByStudent.get(sid) || 0) + Number(row.totalMarks || 0));
     const id = String(row.blueprint);
     if (!obeMarksByBlueprint.has(id)) obeMarksByBlueprint.set(id, []);
     obeMarksByBlueprint.get(id).push(row);
@@ -267,6 +270,7 @@ async function buildSuggestions(courseId, assessments, config) {
     return testNumber ? `ct${testNumber[1]}` : compact;
   };
   const obeGroupName = { ct: "classTests", assignment: "assignment", mid: "mid", final: "final" };
+  const obeExamGroups = { mid: [], final: [] };
   obeBlueprints.forEach((blueprint) => {
     const groupName = obeGroupName[String(blueprint.assessmentType || "").toLowerCase()];
     if (!groupName) return;
@@ -278,10 +282,14 @@ async function buildSuggestions(courseId, assessments, config) {
         ...student,
         score: Number(mark.totalMarks || 0),
         fullMarks: Number(blueprint.totalMarks || 0),
-        totalAll: Number(totalByStudent.get(String(mark.student)) || 0),
+        totalAll: Number((groupName === "mid" || groupName === "final" ? obeTotalByStudent : totalByStudent).get(String(mark.student)) || 0),
       };
     }).filter(Boolean);
     const suggestion = formatSuggestion(`obe:${bid}`, blueprint.assessmentName, "", entries);
+    if (groupName === "mid" || groupName === "final") {
+      obeExamGroups[groupName].push(suggestion);
+      return;
+    }
     const existingIndex = result[groupName].findIndex((row) =>
       normalizeAssessmentName(row.title) === normalizeAssessmentName(blueprint.assessmentName)
     );
@@ -290,6 +298,10 @@ async function buildSuggestions(courseId, assessments, config) {
       result[groupName][existingIndex] = suggestion;
     }
   });
+
+  for (const period of ["mid", "final"]) {
+    result[period] = canonicalExamGroup(period, obeExamGroups[period], result[period]);
+  }
 
   // Aggregate all selected lab reports. If the teacher has not mapped them yet,
   // name matching provides sensible defaults.
@@ -473,7 +485,7 @@ async function buildAutomaticSectionSources(course, siblingCourses = []) {
       CourseObeConfig.findOne({ course: courseId }).select("_id").lean(),
       ObeAssessmentBlueprint.countDocuments({ course: courseId }),
       ObeStudentMark.countDocuments({ course: courseId }),
-      Attendance.countDocuments({ course: courseId }),
+      Attendance.countDocuments({ course: courseId, date: { $type: "date" } }),
     ]);
     const obeReady = Boolean(obeSetup && obeBlueprintCount > 0 && obeMarkCount > 0);
     return {
@@ -511,33 +523,24 @@ const getCourseFileState = async (req, res) => {
       .lean();
     const siblingIds = siblingCourses.map((row) => row._id);
 
-    const [config, siblingConfigs, assessments, currentDocs, automaticSections] = await Promise.all([
-      CourseFileConfig.findOne({ course: courseId, createdBy: req.user.userId }).lean(),
+    const checklist = String(course.courseType || "theory").toLowerCase() === "lab" ? LAB_CHECKLIST : THEORY_CHECKLIST;
+    const allSectionKeys = checklist.filter((item) => item.mode === "all_sections").map((item) => item.key);
+    const configPromise = CourseFileConfig.findOne({ course: courseId, createdBy: req.user.userId }).lean().exec();
+    const assessmentsPromise = Assessment.find({ course: courseId }).sort({ order: 1, createdAt: 1 }).lean().exec();
+    const suggestionsPromise = Promise.all([configPromise, assessmentsPromise]).then(([config, assessments]) => buildSuggestions(courseId, assessments, config || {}));
+    const [config, siblingConfigs, assessments, currentDocs, automaticSections, linkedDocs, suggestions] = await Promise.all([
+      configPromise,
       siblingIds.length
         ? CourseFileConfig.find({ course: { $in: siblingIds }, createdBy: req.user.userId }).lean()
         : Promise.resolve([]),
-      Assessment.find({ course: courseId }).sort({ order: 1, createdAt: 1 }).lean(),
+      assessmentsPromise,
       CourseFileDocument.find({ course: courseId, createdBy: req.user.userId })
         .sort({ itemKey: 1, createdAt: 1 })
         .lean(),
       buildAutomaticSectionSources(course, siblingCourses),
+      siblingIds.length ? CourseFileDocument.find({ course: { $in: siblingIds }, createdBy: req.user.userId, itemKey: { $in: [...allSectionKeys, "obe_gradesheet"] } }).sort({ itemKey: 1, createdAt: 1 }).lean() : Promise.resolve([]),
+      suggestionsPromise,
     ]);
-
-    const suggestions = await buildSuggestions(courseId, assessments, config || {});
-    const checklist = String(course.courseType || "theory").toLowerCase() === "lab" ? LAB_CHECKLIST : THEORY_CHECKLIST;
-    const allSectionKeys = checklist.filter((item) => item.mode === "all_sections").map((item) => item.key);
-
-    // Documents for checklist items that explicitly require all sections are
-    // shared automatically between this faculty's matching section-courses.
-    // Sample scripts/reports stay local to the section that is currently open.
-    const linkedDocs = siblingIds.length
-      ? await CourseFileDocument.find({
-          course: { $in: siblingIds },
-          createdBy: req.user.userId,
-          itemKey: { $in: [...allSectionKeys, "obe_gradesheet"] },
-        }).sort({ itemKey: 1, createdAt: 1 }).lean()
-      : [];
-
     const sourceCourseById = new Map(
       [course, ...siblingCourses].map((row) => [String(row._id), row])
     );
@@ -559,15 +562,14 @@ const getCourseFileState = async (req, res) => {
       return true;
     });
 
-    const documents = await Promise.all(
-      dedupedDocs.map(async (doc) => ({
-        ...doc,
-        id: String(doc._id),
-        sourceCourseId: String(doc.sourceCourseId || doc.course || course._id),
-        linkedFromSibling: doc.linkedFromSibling === true,
-        signedUrl: await createCourseFileSignedUrl(doc.storagePath, 60 * 60).catch(() => ""),
-      }))
-    );
+    // The client previews/downloads through the authenticated document endpoint.
+    // Do not issue one storage signing request per document on every page load.
+    const documents = dedupedDocs.map((doc) => ({
+      ...doc,
+      id: String(doc._id),
+      sourceCourseId: String(doc.sourceCourseId || doc.course || course._id),
+      linkedFromSibling: doc.linkedFromSibling === true,
+    }));
 
     const teacher = course.createdBy || {};
     const baseConfig = config || {
@@ -590,6 +592,7 @@ const getCourseFileState = async (req, res) => {
     const inheritedSetup = (siblingConfigs || []).find((row) => row?.setupCompleted && (row.sections || []).length);
     const effectiveConfig = {
       ...baseConfig,
+      selections: reconcileExamSelections(baseConfig.selections, suggestions.groups),
       // Section/faculty setup describes the shared course-file requirement and
       // can therefore be inherited from another section of the same offering.
       // Assessment mappings/selections remain section-local because their IDs
@@ -767,6 +770,7 @@ const saveCourseFileSelection = async (req, res) => {
 
 const uploadCourseFileDocuments = async (req, res) => {
   const uploadedPaths = [];
+  const createdIds = [];
   try {
     const { courseId } = req.params;
     const course = await getTeacherCourse(courseId, req.user.userId);
@@ -808,10 +812,12 @@ const uploadCourseFileDocuments = async (req, res) => {
         sourceKind: meta.sourceKind === "generated" ? "generated" : "upload",
       });
       created.push(doc);
+      createdIds.push(doc._id);
     }
     return res.status(201).json(created);
   } catch (error) {
     console.error("uploadCourseFileDocuments error", error);
+    if (createdIds.length) await CourseFileDocument.deleteMany({ _id: { $in: createdIds }, createdBy: req.user.userId }).catch((cleanupError) => console.error("Course file upload rollback failed", cleanupError));
     await Promise.all(uploadedPaths.map((p) => deleteCourseFileObject(p).catch(() => {})));
     return res.status(500).json({ message: error?.message || "Upload failed" });
   }
