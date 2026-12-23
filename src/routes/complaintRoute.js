@@ -13,6 +13,7 @@ const {
 
 const {
   createStudentComplaint,
+  updateStudentComplaint,
   getStudentComplaints,
   getTeacherComplaints,
   replyToComplaint,
@@ -28,6 +29,8 @@ router.post(
   issueAttachmentUpload,
   createStudentComplaint
 );
+
+router.put('/student/:id', authMiddleware, requireStudent, issueAttachmentUpload, updateStudentComplaint);
 
 router.get('/student', authMiddleware, requireStudent, getStudentComplaints);
 

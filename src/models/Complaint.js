@@ -83,6 +83,9 @@ const complaintSchema = new mongoose.Schema(
       trim: true,
     },
 
+    studentRevision: { type: Number, default: 0 },
+    studentEditedAt: { type: Date, default: null },
+
     reply: {
       type: String,
       default: "",
