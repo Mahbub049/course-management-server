@@ -47,6 +47,91 @@ const gradeFromPercent = (percent) => {
   return 'F';
 };
 
+// Overall theory marks must use the same CA policies as the OBE Mark
+// Entry grid. Keep mapped question marks separate for CO/PO attainment;
+// selecting the best CTs must not silently change their CO mappings.
+const getTheoryPolicies = (course = {}) => {
+  const ct = course.classTestPolicy || {};
+  const assignment = course.assignmentPolicy || {};
+  return {
+    ct: {
+      mode: ct.mode || 'best_n_average_scaled',
+      bestCount: Number(ct.bestCount) > 0 ? Number(ct.bestCount) : 2,
+      totalWeight: Number(ct.totalWeight) >= 0 ? Number(ct.totalWeight) : 15,
+      manualSelectedAssessmentIds: Array.isArray(ct.manualSelectedAssessmentIds)
+        ? ct.manualSelectedAssessmentIds.map(String)
+        : [],
+    },
+    assignment: {
+      mode: assignment.mode === 'proportional_full_marks'
+        ? 'proportional_full_marks'
+        : 'equal_parts_scaled',
+      totalWeight: Number(assignment.totalWeight) >= 0
+        ? Number(assignment.totalWeight)
+        : 10,
+    },
+  };
+};
+
+const getTheoryGradeMax = (blueprints, policies) => {
+  const maxByType = (type) => blueprints
+    .filter((bp) => bp.assessmentType === type)
+    .reduce((sum, bp) => sum + Number(bp.totalMarks || 0), 0);
+  const hasType = (type) => blueprints.some((bp) => bp.assessmentType === type);
+  return round2(
+    (hasType('ct') ? policies.ct.totalWeight : 0) +
+    (hasType('assignment') ? policies.assignment.totalWeight : 0) +
+    maxByType('mid') + maxByType('final') +
+    Math.min(5, maxByType('attendance'))
+  );
+};
+
+const getTheoryGradeTotal = (assessmentTotals, policies) => {
+  const rowsFor = (type) => assessmentTotals
+    .filter((row) => row.assessmentType === type)
+    .map((row) => ({
+      ...row,
+      pct: row.maxMarks > 0 ? row.totalMarks / row.maxMarks : 0,
+    }));
+  const direct = (type) => round2(rowsFor(type).reduce((sum, row) => sum + row.totalMarks, 0));
+
+  const ctRows = rowsFor('ct');
+  const ctPolicy = policies.ct;
+  let selected;
+  if (ctPolicy.mode === 'manual_average_scaled' && ctPolicy.manualSelectedAssessmentIds.length) {
+    selected = ctRows.filter((row) => ctPolicy.manualSelectedAssessmentIds.includes(row.blueprintId));
+  } else {
+    const count = ctPolicy.mode === 'best_one_scaled' ? 1 : Math.max(1, ctPolicy.bestCount || 2);
+    selected = [...ctRows].sort((a, b) => b.pct - a.pct).slice(0, count);
+  }
+  let ctTotal = 0;
+  if (selected.length) {
+    if (ctPolicy.mode === 'best_n_individual_scaled') {
+      const each = ctPolicy.totalWeight / selected.length;
+      ctTotal = round2(selected.reduce((sum, row) => sum + row.pct * each, 0));
+    } else {
+      ctTotal = round2((selected.reduce((sum, row) => sum + row.pct, 0) / selected.length) * ctPolicy.totalWeight);
+    }
+  }
+
+  const assignmentRows = rowsFor('assignment');
+  const assignmentPolicy = policies.assignment;
+  let assignmentTotal = 0;
+  if (assignmentRows.length) {
+    const full = assignmentRows.reduce((sum, row) => sum + row.maxMarks, 0);
+    if (assignmentPolicy.mode === 'proportional_full_marks' && full > 0) {
+      assignmentTotal = round2(assignmentRows.reduce((sum, row) =>
+        sum + row.pct * assignmentPolicy.totalWeight * row.maxMarks / full, 0));
+    } else {
+      const each = assignmentPolicy.totalWeight / assignmentRows.length;
+      assignmentTotal = round2(assignmentRows.reduce((sum, row) => sum + row.pct * each, 0));
+    }
+  }
+
+  return round2(ctTotal + assignmentTotal + direct('mid') + direct('final') +
+    Math.min(5, direct('attendance')));
+};
+
 const buildOutputData = async (courseId) => {
   const [
     course,
@@ -164,10 +249,10 @@ const buildOutputData = async (courseId) => {
     }
   }
 
-  const totalPossibleMarks = round2(
-    (isLabCourse ? labContinuousMaxMarks : 0) +
-      calculationBlueprints.reduce((sum, bp) => sum + Number(bp.totalMarks || 0), 0)
-  );
+  const theoryPolicies = isLabCourse ? null : getTheoryPolicies(course || {});
+  const totalPossibleMarks = isLabCourse
+    ? round2(labContinuousMaxMarks + calculationBlueprints.reduce((sum, bp) => sum + Number(bp.totalMarks || 0), 0))
+    : getTheoryGradeMax(calculationBlueprints, theoryPolicies);
 
   const markMap = new Map();
   for (const doc of activeObeMarkDocs) {
@@ -288,10 +373,15 @@ const buildOutputData = async (courseId) => {
       courseObtained = round2(courseObtained + blueprintTotal);
       assessmentTotals.push({
         blueprintId: String(bp._id),
+        assessmentType: bp.assessmentType,
         assessmentName: bp.assessmentName,
         totalMarks: blueprintTotal,
         maxMarks: Number(bp.totalMarks || 0),
       });
+    }
+
+    if (!isLabCourse) {
+      courseObtained = getTheoryGradeTotal(assessmentTotals, theoryPolicies);
     }
 
     const totalPercent = totalPossibleMarks > 0 ? round2((courseObtained / totalPossibleMarks) * 100) : 0;
@@ -405,6 +495,7 @@ const buildOutputData = async (courseId) => {
   return {
     thresholdPercent,
     totalStudents,
+    gradeCalculation: isLabCourse ? 'lab-continuous-and-exams' : 'obe-assessment-policies',
     totalPossibleMarks: round2(totalPossibleMarks),
     obeTotalPossibleMarks: round2(obeTotalPossibleMarks),
     continuousAssessment: isLabCourse

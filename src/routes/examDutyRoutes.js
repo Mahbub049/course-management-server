@@ -3,6 +3,7 @@
 const router = require('express').Router();
 const { authMiddleware, requireTeacher } = require('../middleware/authMiddleware');
 const controller = require('../controllers/examDutyController');
+const { getDashboardDuties } = require('../controllers/examDutyDashboardController');
 
 function handler(name) {
   const fn = controller[name];
@@ -17,6 +18,7 @@ function handler(name) {
 }
 
 router.use(authMiddleware, requireTeacher);
+router.get('/dashboard', getDashboardDuties);
 router.get('/sessions', handler('listSessions'));
 router.post('/import', handler('importRows'));
 router.delete('/sessions/:id', handler('deleteSession'));
