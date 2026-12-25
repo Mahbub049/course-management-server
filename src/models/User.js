@@ -109,6 +109,18 @@ const userSchema = new mongoose.Schema(
       required: true,
     },
 
+    // Only the initial/reset password uses the roll number. Never persist it in plaintext.
+    passwordSetupMode: {
+      type: String,
+      enum: ["roll", "none"],
+      default: "none",
+    },
+    passwordVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
     firstLogin: {
       type: Boolean,
       default: true,

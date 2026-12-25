@@ -13,18 +13,27 @@ const LabSubmission = require("../models/LabSubmission");
 const NotebookNote = require("../models/NotebookNote");
 const { sendMail } = require("../utils/mailer");
 
-// ---------------------------------------------
-// HELPER: Generate Random Password
-// ---------------------------------------------
-const generateRandomPassword = (length = 8) => {
-  const chars =
-    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@#$!";
-  let pass = "";
-  for (let i = 0; i < length; i++) {
-    pass += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return pass;
-};
+// A student account is shared across all courses. Reset is global, but must
+// only be initiated by a teacher who owns a course enrolling that student.
+const passwordState = (student) => !student ? "unknown" : student.firstLogin === true
+  ? (student.passwordSetupMode === "roll" ? "roll_setup" : "legacy_setup")
+  : "ready";
+
+async function resetToRoll(student) {
+  const roll = String(student.username).trim();
+  await student.setPassword(roll);
+  // Atomic version increment invalidates all previously issued JWTs.
+  const result = await User.updateOne({ _id: student._id, role: "student" }, {
+    $set: { passwordHash: student.passwordHash, firstLogin: true,
+      passwordSetupMode: "roll", pendingRecoveryEmail: "", passwordResetOtpHash: null,
+      passwordResetOtpExpires: null, passwordResetOtpAttempts: 0,
+      passwordResetVerified: false, passwordResetVerifiedExpires: null },
+    $inc: { passwordVersion: 1 }
+  });
+  if (!result.matchedCount) throw new Error("Student account no longer exists.");
+  await Enrollment.updateMany({ student: student._id }, { $unset: { temporaryPassword: 1 } })
+    .catch(error => console.error("Legacy credential cleanup failed", error));
+}
 
 // small helper: normalize email (avoid null/empty string duplicates)
 // Bulk-pasted tables often contain a third column such as "Regular".
@@ -47,11 +56,14 @@ const getTeacherCourseOr404 = async (courseId, teacherId) => {
 exports.addStudentToCourse = async (req, res) => {
   try {
     const { courseId } = req.params;
-    const { roll, name, email } = req.body;
+    const { name, email } = req.body;
+    const roll = String(req.body?.roll || "").replace(/\u200B/g, "").trim();
 
     if (!roll || !name) {
       return res.status(400).json({ message: "Roll and Name are required." });
     }
+
+    if (!/^\d{6,20}$/.test(roll)) return res.status(400).json({ message: "Student roll must contain 6 to 20 digits." });
 
     // Ensure this teacher owns the target course
     const course = await getTeacherCourseOr404(courseId, req.user?.userId);
@@ -86,23 +98,20 @@ exports.addStudentToCourse = async (req, res) => {
 
     if (!student) {
       // Create brand new student account
-      const password = generateRandomPassword();
+      const password = roll;
       temporaryPassword = password;
 
       const userData = {
         username: roll,
         name,
         role: "student",
+        firstLogin: true, passwordSetupMode: "roll",
       };
       if (emailValue) userData.email = emailValue;
 
       student = new User(userData);
 
-      if (typeof student.setPassword === "function") {
-        await student.setPassword(password);
-      } else {
-        student.password = password;
-      }
+      await student.setPassword(password);
 
       await student.save();
       note = "New account created & enrolled";
@@ -115,7 +124,6 @@ exports.addStudentToCourse = async (req, res) => {
       enrollment = await Enrollment.create({
         course: courseId,
         student: student._id,
-        temporaryPassword: temporaryPassword || undefined,
       });
     } catch (enrollmentError) {
       // Protect against a race where another request enrolled the same student
@@ -141,8 +149,9 @@ exports.addStudentToCourse = async (req, res) => {
         name: student.name,
         email: student.email || null,
       },
-      temporaryPassword,
-      note,
+      passwordState: passwordState(student),
+      temporaryPassword: null,
+      note: temporaryPassword ? "New account: initial password is the roll number; change required at first login." : note,
     });
   } catch (err) {
     console.error("Add Student Error:", err);
@@ -176,13 +185,13 @@ exports.bulkAddStudentsToCourse = async (req, res) => {
       const name = String(row?.name || "").replace(/\s+/g, " ").trim();
       const emailValue = normalizeEmail(row?.email);
 
-      if (!roll || !name) {
+      if (!/^\d{6,20}$/.test(roll) || !name) {
         results.push({
           roll,
           name,
           email: emailValue || null,
           status: "error",
-          note: "Invalid row — roll and name required",
+          note: "Invalid row — name and 6–20 digit roll required",
         });
         continue;
       }
@@ -207,23 +216,20 @@ exports.bulkAddStudentsToCourse = async (req, res) => {
         let student = await User.findOne({ username: roll, role: "student" });
 
         if (!student) {
-          const password = generateRandomPassword();
+          const password = roll;
           temporaryPassword = password;
 
           const userData = {
             username: roll,
             name,
             role: "student",
+            firstLogin: true, passwordSetupMode: "roll",
           };
           if (emailValue) userData.email = emailValue;
 
           student = new User(userData);
 
-          if (typeof student.setPassword === "function") {
-            await student.setPassword(password);
-          } else {
-            student.password = password;
-          }
+          await student.setPassword(password);
 
           await student.save();
           note = "New student created & enrolled";
@@ -244,8 +250,7 @@ exports.bulkAddStudentsToCourse = async (req, res) => {
           enrollment = await Enrollment.create({
             course: courseId,
             student: student._id,
-            temporaryPassword: temporaryPassword || undefined,
-          });
+              });
         }
 
         results.push({
@@ -259,8 +264,9 @@ exports.bulkAddStudentsToCourse = async (req, res) => {
               : "existing",
           enrollmentId: enrollment._id,
           studentId: student._id,
-          temporaryPassword,
-          note: wasAlreadyEnrolled ? "Already enrolled in this course" : note,
+          passwordState: passwordState(student),
+          temporaryPassword: null,
+          note: wasAlreadyEnrolled ? "Already enrolled in this course" : temporaryPassword ? "Initial password is the roll number; first-login change required." : note,
         });
       } catch (rowError) {
         console.error(`Bulk Add Row Error (${roll}):`, rowError);
@@ -401,7 +407,8 @@ exports.getCourseStudents = async (req, res) => {
       roll: enr.student?.username,
       name: enr.student?.name,
       email: enr.student?.email || null,
-      temporaryPassword: enr.temporaryPassword || null,
+      passwordState: passwordState(enr.student),
+      temporaryPassword: null,
     }));
 
     return res.json(list);
@@ -471,6 +478,9 @@ exports.updateCourseStudent = async (req, res) => {
     student.name = name;
     student.email = emailValue || undefined;
     await student.save();
+    if (oldRoll !== roll && student.firstLogin === true && student.passwordSetupMode === "roll") {
+      await resetToRoll(student);
+    }
 
     // Keep denormalized roll/name snapshots consistent with the account.
     const studentEnrollments = await Enrollment.find({ student: student._id })
@@ -518,6 +528,7 @@ exports.updateCourseStudent = async (req, res) => {
         name: student.name,
         email: student.email || null,
       },
+      passwordState: passwordState(student),
       loginChanged: oldRoll !== roll,
     });
   } catch (err) {
@@ -604,49 +615,24 @@ exports.removeAllStudentsFromCourse = async (req, res) => {
 };
 
 // ===============================================================
-// 5️⃣ RESET STUDENT PASSWORD (Regenerate)  (by studentId)
+// 5. Reset to roll (teacher-owned course, enrolled students only).
 // ===============================================================
 exports.resetStudentPassword = async (req, res) => {
   try {
     const { courseId, studentId } = req.params;
-
-    const enrollment = await Enrollment.findOne({
-      course: courseId,
-      student: studentId,
-    }).populate("student");
-
-    if (!enrollment) {
+    if (!await getTeacherCourseOr404(courseId, req.user?.userId)) {
+      return res.status(404).json({ message: "Course not found (or not yours)." });
+    }
+    const enrollment = await Enrollment.findOne({ course: courseId, student: studentId }).populate("student");
+    if (!enrollment?.student || enrollment.student.role !== "student") {
       return res.status(404).json({ message: "Student is not enrolled in this course." });
     }
-
-    const student = enrollment.student;
-    if (!student) {
-      return res.status(404).json({ message: "Student account not found." });
-    }
-
-    const newPassword = generateRandomPassword();
-
-    if (typeof student.setPassword === "function") {
-      await student.setPassword(newPassword);
-    } else {
-      student.password = newPassword;
-    }
-
-    await student.save();
-
-    enrollment.temporaryPassword = newPassword;
-    await enrollment.save();
-
+    await resetToRoll(enrollment.student);
     return res.json({
       enrollmentId: enrollment._id,
-      student: {
-        id: student._id,
-        roll: student.username,
-        name: student.name,
-        email: student.email || null,
-      },
-      temporaryPassword: newPassword,
-      note: "Password regenerated successfully",
+      passwordState: "roll_setup",
+      temporaryPassword: null,
+      note: "Password reset to the roll number. A personal password is required on next login.",
     });
   } catch (err) {
     console.error("Password Reset Error:", err);
@@ -654,56 +640,35 @@ exports.resetStudentPassword = async (req, res) => {
   }
 };
 
-// ===============================================================
-// 5B️⃣ RESET ALL STUDENT PASSWORDS (Regenerate All)
-// ===============================================================
+// Explicitly confirmed bulk reset. Existing accounts are shared across courses.
 exports.resetAllStudentPasswords = async (req, res) => {
   try {
     const { courseId } = req.params;
-
-    const enrollments = await Enrollment.find({ course: courseId }).populate("student");
-
-    if (!enrollments.length) {
-      return res.status(404).json({ message: "No students found in this course." });
+    if (!await getTeacherCourseOr404(courseId, req.user?.userId)) {
+      return res.status(404).json({ message: "Course not found (or not yours)." });
     }
-
-    const updatedStudents = [];
-
+    if (req.body?.confirm !== true) {
+      return res.status(400).json({ message: "Confirm the bulk reset first." });
+    }
+    const enrollments = await Enrollment.find({ course: courseId }).populate("student");
+    const updatedStudents = [], failedStudents = [];
     for (const enrollment of enrollments) {
       const student = enrollment.student;
-      if (!student) continue;
-
-      const newPassword = generateRandomPassword();
-
-      if (typeof student.setPassword === "function") {
-        await student.setPassword(newPassword);
-      } else {
-        student.password = newPassword;
+      if (!student || student.role !== "student") continue;
+      try {
+        await resetToRoll(student);
+        updatedStudents.push({ enrollmentId: enrollment._id, studentId: student._id,
+          roll: student.username, passwordState: "roll_setup", temporaryPassword: null });
+      } catch (error) {
+        console.error("Bulk reset student failed", error);
+        failedStudents.push({ enrollmentId: enrollment._id, roll: student.username });
       }
-
-      await student.save();
-
-      enrollment.temporaryPassword = newPassword;
-      await enrollment.save();
-
-      updatedStudents.push({
-        enrollmentId: enrollment._id,
-        studentId: student._id,
-        roll: student.username,
-        name: student.name,
-        email: student.email || null,
-        temporaryPassword: newPassword,
-      });
     }
-
-    return res.json({
-      message: "All student passwords regenerated successfully.",
-      totalUpdated: updatedStudents.length,
-      students: updatedStudents,
-    });
+    return res.json({ message: "Password reset completed.", totalUpdated: updatedStudents.length,
+      students: updatedStudents, failedStudents, totalFailed: failedStudents.length });
   } catch (err) {
     console.error("Reset All Passwords Error:", err);
-    return res.status(500).json({ message: "Failed to reset all student passwords." });
+    return res.status(500).json({ message: "Failed to reset student passwords." });
   }
 };
 
@@ -713,6 +678,9 @@ exports.resetAllStudentPasswords = async (req, res) => {
 exports.exportCourseStudents = async (req, res) => {
   try {
     const { courseId } = req.params;
+    if (!await getTeacherCourseOr404(courseId, req.user?.userId)) {
+      return res.status(404).json({ message: "Course not found (or not yours)." });
+    }
 
     const enrollments = await Enrollment.find({ course: courseId })
       .populate("student")
@@ -722,7 +690,7 @@ exports.exportCourseStudents = async (req, res) => {
       Roll: enr.student?.username || "",
       Name: enr.student?.name || "",
       Email: enr.student?.email || "",
-      Password: enr.temporaryPassword || "",
+      "Password Status": passwordState(enr.student) === "roll_setup" ? "Roll number (change required)" : passwordState(enr.student) === "legacy_setup" ? "Change required (existing password)" : "Personal password",
     }));
 
     return res.json(rows);
@@ -738,6 +706,9 @@ exports.exportCourseStudents = async (req, res) => {
 exports.sendPasswordsByEmail = async (req, res) => {
   try {
     const { courseId } = req.params;
+    if (!await getTeacherCourseOr404(courseId, req.user?.userId)) {
+      return res.status(404).json({ message: "Course not found (or not yours)." });
+    }
 
     // optional custom message from teacher
     const customMessage =
@@ -769,7 +740,7 @@ exports.sendPasswordsByEmail = async (req, res) => {
       const student = enr.student;
       const to = student?.email;
       const username = student?.username || "";
-      const password = enr.temporaryPassword || "";
+      const password = passwordState(student) === "roll_setup" ? username : "";
 
       if (!to) {
         results.skippedNoEmail++;
@@ -783,7 +754,7 @@ exports.sendPasswordsByEmail = async (req, res) => {
           username,
           email: to,
           status: "skipped",
-          reason: "No temporary password saved",
+          reason: "Account is not awaiting roll-password setup",
         });
         continue;
       }
@@ -795,7 +766,7 @@ exports.sendPasswordsByEmail = async (req, res) => {
 
           <div style="border:1px solid #e5e7eb; padding:12px; border-radius:8px;">
             <p style="margin:0;"><b>Username (Roll):</b> ${username}</p>
-            <p style="margin:6px 0 0;"><b>Temporary Password:</b> ${password}</p>
+            <p style="margin:6px 0 0;"><b>Initial password:</b> Your roll number (change required at first login)</p>
           </div>
 
           <p style="margin:12px 0 0; color:#475569; font-size:13px;">

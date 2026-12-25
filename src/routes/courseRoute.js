@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 
 const { authMiddleware, requireTeacher } = require("../middleware/authMiddleware");
+const { getMarkEntryProgress } = require("../controllers/markEntryDashboardController");
 
 // Controllers
 const {
@@ -152,6 +153,7 @@ const teacherOnly = [authMiddleware, requireTeacher];
 // ✅ COURSES
 // ===================================================
 router.get("/", ...teacherOnly, getCourses);
+router.get("/mark-entry-progress", ...teacherOnly, getMarkEntryProgress);
 router.get("/:courseId/students/export", ...teacherOnly, exportCourseStudents);
 router.get("/:courseId/self-study-bill", ...teacherOnly, getSelfStudyBill);
 router.put("/:courseId/self-study-bill/intakes", ...teacherOnly, updateSelfStudyBillIntakes);

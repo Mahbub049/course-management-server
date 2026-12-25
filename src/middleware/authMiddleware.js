@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
+const User = require("../models/User");
 
-const authMiddleware = (req, res, next) => {
+const authenticate = (allowPasswordSetup = false) => async (req, res, next) => {
   const authHeader = req.headers.authorization; // "Bearer token"
 
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -22,12 +23,36 @@ const authMiddleware = (req, res, next) => {
       return res.status(401).json({ message: "Invalid token payload" });
     }
 
+    // Check current credentials rather than trusting a long-lived JWT claim.
+    // Existing unversioned tokens remain valid only until the next password change.
+    // Teachers do not have forced first-login setup.
+    let account;
+    try {
+      account = await User.findById(decoded.id).select("role firstLogin passwordVersion").lean();
+    } catch (error) {
+      console.error("Account session lookup failed", error);
+      return res.status(503).json({ message: "Unable to verify session. Please retry." });
+    }
+    if (!account || account.role !== decoded.role ||
+        Number(decoded.passwordVersion || 0) !== Number(account.passwordVersion || 0)) {
+      return res.status(401).json({ message: "Your session has expired. Please sign in again." });
+    }
+    req.user.rememberMe = Boolean(decoded.rememberMe || (decoded.exp - decoded.iat > 86400));
+    if (account.role === "student" && account.firstLogin === true && !allowPasswordSetup) {
+      return res.status(403).json({
+        code: "PASSWORD_CHANGE_REQUIRED",
+        message: "Set your personal password before using the portal.",
+      });
+    }
     next();
   } catch (err) {
     console.error("JWT error", err);
     return res.status(401).json({ message: "Invalid or expired token" });
   }
 };
+
+const authMiddleware = authenticate(false);
+const passwordSetupAuth = authenticate(true);
 
 const requireTeacher = (req, res, next) => {
   // ✅ FIX: req.user may be undefined if authMiddleware didn't run
@@ -61,6 +86,7 @@ const studentOnly = [authMiddleware, requireStudent];
 
 module.exports = {
   authMiddleware,
+  passwordSetupAuth,
   requireTeacher,
   requireStudent,
   teacherOnly,

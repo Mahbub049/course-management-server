@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
+const Enrollment = require("../models/Enrollment");
 const { sendMail } = require("../utils/mailer");
 
 const OTP_EXPIRY_MINUTES = 10;
@@ -18,10 +19,12 @@ const generateToken = (user, rememberMe = false) => {
     {
       id: user._id,
       role: user.role,
+      passwordVersion: Number(user.passwordVersion || 0),
+      rememberMe: Boolean(rememberMe),
     },
     process.env.JWT_SECRET,
     {
-      expiresIn: rememberMe ? "30d" : "1d",
+      expiresIn: user.role === "student" && user.firstLogin === true ? "15m" : rememberMe ? "30d" : "1d",
     }
   );
 };
@@ -132,10 +135,13 @@ const login = async (req, res) => {
 
     const token = generateToken(user, rememberMe);
 
+    if (user.role === "student" && user.firstLogin === true) {
+      return res.json({ token, role: "student", username: user.username, firstLogin: true });
+    }
     res.json({
       token,
       role: user.role,
-      firstLogin: user.firstLogin,
+      firstLogin: user.role === "student" && user.firstLogin === true,
       name: user.name,
       username: user.username,
       email: user.email || "",
@@ -268,17 +274,44 @@ const changePassword = async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
+    const minimum = user.role === "student" ? 8 : 6;
+    if (typeof newPassword !== "string" || newPassword.length < minimum ||
+        Buffer.byteLength(newPassword, "utf8") > 72 ||
+        newPassword === String(user.username) || newPassword === oldPassword ||
+        !newPassword.trim()) {
+      return res.status(400).json({ message: `Choose a different password of at least ${minimum} characters (maximum 72 bytes), not your roll/username.` });
+    }
     const isValid = await user.validatePassword(oldPassword);
 
     if (!isValid) {
-      return res.status(401).json({ message: "Old password is incorrect" });
+      return res.status(400).json({ message: "Old password is incorrect" });
     }
 
+    // Compare-and-set: a concurrent teacher reset must not be overwritten by
+    // a request that was authorized with the previous password.
+    const oldHash = user.passwordHash;
+    const version = Number(user.passwordVersion || 0);
     await user.setPassword(newPassword);
+    const update = await User.updateOne(
+      { _id: user._id, passwordHash: oldHash },
+      { $set: { passwordHash: user.passwordHash, firstLogin: false,
+        passwordSetupMode: "none", passwordVersion: version + 1,
+        pendingRecoveryEmail: "", passwordResetOtpHash: null,
+        passwordResetOtpExpires: null, passwordResetOtpAttempts: 0,
+        passwordResetVerified: false, passwordResetVerifiedExpires: null } }
+    );
+    if (!update.modifiedCount) return res.status(409).json({ message: "Your password changed elsewhere. Sign in again." });
     user.firstLogin = false;
-    await user.save();
-
-    res.json({ message: "Password changed successfully" });
+    user.passwordVersion = version + 1;
+    // Remove any historical plaintext enrollment credentials. Failure here
+    // must not undo a successful password change; no endpoint displays them.
+    if (user.role === "student") {
+      await Enrollment.updateMany({ student: user._id }, { $unset: { temporaryPassword: 1 } })
+        .catch(error => console.error("Legacy enrollment credential cleanup failed", error));
+    }
+    res.json({ message: "Password changed successfully", token: generateToken(user, req.user.rememberMe), firstLogin: false,
+      profile: { role: user.role, username: user.username, name: user.name, email: user.email || "",
+        phone: user.phone || "", profileImage: user.profileImage || "" } });
   } catch (err) {
     console.error("Change password error", err);
     res.status(500).json({ message: "Server error" });
@@ -291,13 +324,16 @@ const getProfile = async (req, res) => {
     const userId = req.user?.userId || req.user?.id;
 
     const user = await User.findById(userId).select(
-      "username name email phone role shortCode designation department profileImage signatureImage"
+      "username name email phone role shortCode designation department profileImage signatureImage firstLogin"
     );
 
     if (!user) {
       return res.status(404).json({ message: "User not found." });
     }
 
+    if (user.role === "student" && user.firstLogin === true) {
+      return res.json({ role: "student", username: user.username, firstLogin: true });
+    }
     return res.json({
       id: user._id,
       username: user.username,
@@ -308,6 +344,7 @@ const getProfile = async (req, res) => {
       designation: user.designation || "",
       department: user.department || "",
       role: user.role,
+      firstLogin: user.role === "student" && user.firstLogin === true,
       profileImage: user.profileImage || "",
       signatureImage: user.signatureImage || "",
     });
